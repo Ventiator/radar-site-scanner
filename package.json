@@ -1,0 +1,17 @@
+{
+  "name": "radar-site-scanner",
+  "private": true,
+  "type": "module",
+  "description": "Scheduled website screenshots for a hosted dashboard, run on GitHub Actions.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "scan": "node --no-warnings worker.ts"
+  },
+  "dependencies": {
+    "@huggingface/hub": "^2.18.1",
+    "playwright": "^1.65.2",
+    "sharp": "^0.35.6"
+  }
+}

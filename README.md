@@ -1,0 +1,10 @@
+# radar-site-scanner
+
+Every 15 minutes GitHub Actions takes the website queue from a hosted dashboard, screenshots each site in headless
+Chromium (desktop + mobile), stores the images in a private Hugging Face dataset and sends the scan results back.
+
+- `core.ts`: the scan (screenshots, text, links, stack, tech signals)
+- `worker.ts`: queue → scan → upload → results
+- `.github/workflows/scan.yml`: the schedule
+
+Secrets: `RADAR_URL`, `WORKER_TOKEN`, `HF_TOKEN`, `HF_REPO`. Run it by hand from the Actions tab ("Run workflow").
