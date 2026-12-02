@@ -1,6 +1,6 @@
 /**
- * Website scans for the hosted Radar, run by GitHub Actions every 15 minutes (Chromium needs more memory than the
- * Railway box has). Takes the queue from Radar, scans each site, stores the screenshots in the private Hugging Face
+ * Website scans for the hosted Radar, run by GitHub Actions back to back (each run works ~40 min, then starts the
+ * next; Chromium needs more memory than the Railway box has). Takes the queue from Radar, scans each site, stores the screenshots in the private Hugging Face
  * dataset, then sends the results back to Radar.
  * Env: RADAR_URL, WORKER_TOKEN, HF_TOKEN, HF_REPO (e.g. user/meta-radar-data), MAX_SITES, BUDGET_MIN.
  */
@@ -12,8 +12,9 @@ const RADAR = (process.env.RADAR_URL ?? "").replace(/\/$/, "");
 const TOKEN = process.env.WORKER_TOKEN ?? "";
 const HF_TOKEN = process.env.HF_TOKEN ?? "";
 const HF_REPO = process.env.HF_REPO ?? "";
-const MAX = Number(process.env.MAX_SITES ?? 240);
-const BUDGET = Number(process.env.BUDGET_MIN ?? 11) * 60_000;
+const MAX = Number(process.env.MAX_SITES ?? 60);
+/** How long one run keeps going: it scans what's queued, checks again every minute, and stops after this. */
+const BUDGET = Number(process.env.BUDGET_MIN ?? 40) * 60_000;
 const TABS = 3;
 if (!RADAR || !TOKEN || !HF_TOKEN || !HF_REPO) throw new Error("RADAR_URL, WORKER_TOKEN, HF_TOKEN and HF_REPO are required");
 
@@ -24,18 +25,15 @@ const api = async (path: string, init?: RequestInit) => {
   return r.json();
 };
 
-const queue = (await api(`/api/worker/sites?limit=${MAX}`)) as { mint: string; url: string }[];
-console.log(`${queue.length} sites queued`);
-if (!queue.length) process.exit(0);
-
 type Result = Record<string, unknown>;
 let files: { path: string; content: Blob }[] = [];
 let results: Result[] = [];
 let ok = 0;
 let failed = 0;
+let chain: Promise<void> = Promise.resolve();
 
 /** Screenshots first, then the results that point at them, so the dashboard never links a missing file. */
-async function flush() {
+async function send() {
   if (!results.length) return;
   const f = files;
   const r = results;
@@ -44,31 +42,55 @@ async function flush() {
   if (f.length) await uploadFiles({ repo: { type: "dataset", name: HF_REPO }, accessToken: HF_TOKEN, files: f, commitTitle: `screenshots: ${f.length} files` });
   await api("/api/worker/sites", { method: "POST", body: JSON.stringify({ results: r }) });
 }
+/** One upload at a time (parallel commits to the same branch would conflict). */
+function flush() {
+  chain = chain.then(send).catch((e) => console.log(`flush failed: ${(e as Error).message}`));
+  return chain;
+}
 
 const browser = await chromium.launch({ args: ["--disable-dev-shm-usage", "--mute-audio"] });
-let i = 0;
-await Promise.all(Array.from({ length: TABS }, async () => {
-  while (i < queue.length && Date.now() - started < BUDGET) {
-    const { mint, url } = queue[i++];
-    const now = Date.now();
-    try {
-      const s = await scanPage(browser, url, { light: true });
-      files.push({ path: `shots/${mint}-d.webp`, content: new Blob([new Uint8Array(s.desktop)]) });
-      if (s.mobile) files.push({ path: `shots/${mint}-m.webp`, content: new Blob([new Uint8Array(s.mobile)]) });
-      results.push({
-        mint, url, checked_at: now, status: s.status, final_url: s.finalUrl, title: s.info.title, description: s.info.description,
-        headings: JSON.stringify(s.info.headings), text: s.info.text, links: JSON.stringify(s.info.links), stack: JSON.stringify(s.info.stack),
-        signals: JSON.stringify(s.info.signals), shot_desktop: `media/shots/${mint}-d.webp`, shot_mobile: s.mobile ? `media/shots/${mint}-m.webp` : null,
-        error: null, color: s.color, theme: s.theme,
-      });
-      ok++;
-    } catch (e) {
-      results.push({ mint, url, checked_at: now, error: String((e as Error).message ?? e).slice(0, 300) });
-      failed++;
+
+async function scanAll(queue: { mint: string; url: string }[]) {
+  let i = 0;
+  await Promise.all(Array.from({ length: TABS }, async () => {
+    while (i < queue.length && Date.now() - started < BUDGET) {
+      const { mint, url } = queue[i++];
+      const now = Date.now();
+      try {
+        const s = await scanPage(browser, url, { light: true });
+        files.push({ path: `shots/${mint}-d.webp`, content: new Blob([new Uint8Array(s.desktop)]) });
+        if (s.mobile) files.push({ path: `shots/${mint}-m.webp`, content: new Blob([new Uint8Array(s.mobile)]) });
+        results.push({
+          mint, url, checked_at: now, status: s.status, final_url: s.finalUrl, title: s.info.title, description: s.info.description,
+          headings: JSON.stringify(s.info.headings), text: s.info.text, links: JSON.stringify(s.info.links), stack: JSON.stringify(s.info.stack),
+          signals: JSON.stringify(s.info.signals), shot_desktop: `media/shots/${mint}-d.webp`, shot_mobile: s.mobile ? `media/shots/${mint}-m.webp` : null,
+          error: null, color: s.color, theme: s.theme,
+        });
+        ok++;
+      } catch (e) {
+        results.push({ mint, url, checked_at: now, error: String((e as Error).message ?? e).slice(0, 300) });
+        failed++;
+      }
+      // Small batches when the queue is short, so a fresh coin shows up within a minute or two.
+      if (results.length >= (queue.length < 10 ? 1 : 15)) await flush();
     }
-    if (results.length >= 15) await flush().catch((e) => console.log(`flush failed: ${(e as Error).message}`));
+  }));
+  await flush();
+}
+
+while (Date.now() - started < BUDGET) {
+  let queue: { mint: string; url: string }[] = [];
+  try {
+    queue = (await api(`/api/worker/sites?limit=${MAX}`)) as { mint: string; url: string }[];
+  } catch (e) {
+    console.log(`queue: ${(e as Error).message}`);
   }
-}));
-await flush();
+  if (queue.length) {
+    console.log(`${new Date().toISOString().slice(11, 19)} ${queue.length} sites queued`);
+    await scanAll(queue);
+  } else {
+    await new Promise((r) => setTimeout(r, 60_000));
+  }
+}
 await browser.close();
-console.log(`done: ${ok} scanned, ${failed} failed, ${queue.length - ok - failed} left for the next run, ${Math.round((Date.now() - started) / 1000)}s`);
+console.log(`done: ${ok} scanned, ${failed} failed in ${Math.round((Date.now() - started) / 60_000)} min`);

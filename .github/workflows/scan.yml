@@ -12,11 +12,12 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +49,13 @@ jobs:
           WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ secrets.HF_REPO }}
+
+      # Runs chain: each one starts the next, so scanning never stops. The schedule above only restarts a broken chain.
+      - name: Start the next run
+        if: always()
+        run: gh workflow run scan.yml --ref main -R ${{ github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       # GitHub pauses scheduled workflows after 60 days without a commit: touch a file once a month.
       - name: Keep the schedule alive
