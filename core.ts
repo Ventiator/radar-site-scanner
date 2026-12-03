@@ -14,7 +14,7 @@ export const KEYWORDS = [
 ];
 
 /** Runs inside the page: everything we want to know about the site, in one pass. */
-function inspect() {
+export function inspect() {
   const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
   const html = document.documentElement.outerHTML;
   const headings = [...document.querySelectorAll("h1, h2")].map((h) => (h as HTMLElement).innerText.trim()).filter(Boolean).slice(0, 10);

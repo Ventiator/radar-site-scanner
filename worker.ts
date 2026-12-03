@@ -7,6 +7,7 @@
 import { uploadFiles } from "@huggingface/hub";
 import { chromium } from "playwright";
 import { scanPage } from "./core.ts";
+import { capture, zipPack } from "./copy.ts";
 
 const RADAR = (process.env.RADAR_URL ?? "").replace(/\/$/, "");
 const TOKEN = process.env.WORKER_TOKEN ?? "";
@@ -78,7 +79,54 @@ async function scanAll(queue: { mint: string; url: string }[]) {
   await flush();
 }
 
+/**
+ * Copy tek: whole-site captures asked for in the dashboard. The zip goes to the dataset (copies/), then Radar is told
+ * where it is. Checked before every round of site scans, so a request starts within half a minute.
+ */
+type CopyJob = { id: number; url: string; name: string | null; ticker: string | null; colors: string | null; notes: string | null; image: string | null; image_name: string | null };
+const COPY_MS = 8 * 60_000;
+async function copies() {
+  for (let n = 0; n < 5; n++) {
+    let job: CopyJob | null = null;
+    try {
+      job = (await api("/api/worker/copies")) as CopyJob | null;
+    } catch (e) {
+      console.log(`copies: ${(e as Error).message}`);
+    }
+    if (!job) return;
+    const t = Date.now();
+    console.log(`copy #${job.id}: ${job.url}`);
+    let report: Record<string, unknown>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pack = await Promise.race([
+        capture(browser, job.url, {
+          name: job.name, ticker: job.ticker, colors: job.colors, notes: job.notes,
+          image: job.image ? { name: job.image_name ?? "image.png", data: Buffer.from(job.image, "base64") } : null,
+        }, (s) => console.log(`  ${s}`)),
+        new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error("the capture took too long")), COPY_MS); }),
+      ]);
+      clearTimeout(timer);
+      const zip = zipPack(pack);
+      const file = `${job.id}-${pack.root}.zip`;
+      // Same queue as the screenshot uploads: two commits at once would conflict.
+      const up = chain.then(() => uploadFiles({ repo: { type: "dataset", name: HF_REPO }, accessToken: HF_TOKEN, files: [{ path: `copies/${file}`, content: new Blob([new Uint8Array(zip)]) }], commitTitle: `copy: ${file}` }));
+      chain = up.then(() => {}, () => {});
+      await up;
+      report = { id: job.id, ok: true, file, bytes: zip.length, title: pack.title };
+      console.log(`copy #${job.id}: ${file}, ${(zip.length / 1048576).toFixed(1)} MB in ${Math.round((Date.now() - t) / 1000)}s`);
+    } catch (e) {
+      report = { id: job.id, ok: false, error: String((e as Error).message ?? e).split(String.fromCharCode(10))[0].slice(0, 300) };
+      console.log(`copy #${job.id} failed: ${report.error}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    await api("/api/worker/copies", { method: "POST", body: JSON.stringify(report) }).catch((e) => console.log(`copies report: ${(e as Error).message}`));
+  }
+}
+
 while (Date.now() - started < BUDGET) {
+  await copies();
   let queue: { mint: string; url: string }[] = [];
   try {
     queue = (await api(`/api/worker/sites?limit=${MAX}`)) as { mint: string; url: string }[];
@@ -89,7 +137,7 @@ while (Date.now() - started < BUDGET) {
     console.log(`${new Date().toISOString().slice(11, 19)} ${queue.length} sites queued`);
     await scanAll(queue);
   } else {
-    await new Promise((r) => setTimeout(r, 60_000));
+    await new Promise((r) => setTimeout(r, 20_000));
   }
 }
 await browser.close();
