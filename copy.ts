@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zipSync, type Zippable } from "fflate";
+import { unzipSync, zipSync, type Zippable } from "fflate";
 import type { Browser, BrowserContext, Page, Response } from "playwright";
 import sharp from "sharp";
 import { inspect, type SiteInfo } from "./core.ts";
@@ -448,9 +448,15 @@ const pageKey = (u: URL) => `${u.origin}${u.pathname.replace(/\/$/, "") || "/"}`
  * The capture
  * -------------------------------------------------------------------------------------------------------------- */
 
-export async function capture(browser: Browser, url: string, brief: Brief = {}, log: (s: string) => void = () => {}): Promise<Pack> {
+/**
+ * lite: for the automatic archive of tech sites (no video, fewer screens, up to 3 linked pages).
+ * original + source: capturing an archived copy (the Wayback Machine) of a site that is down.
+ */
+export type CaptureOpts = { lite?: boolean; original?: string; source?: string };
+
+export async function capture(browser: Browser, url: string, brief: Brief = {}, log: (s: string) => void = () => {}, o: CaptureOpts = {}): Promise<Pack> {
   const start = new URL(url);
-  const host = start.host.replace(/^www\./, "");
+  const host = new URL(o.original ?? url).host.replace(/^www\./, "");
   const day = new Date().toISOString().slice(0, 10);
   const root = `copy-${host.replace(/[^\w.-]+/g, "-")}-${day}`;
   const out = new Map<string, Buffer | string>();
@@ -460,14 +466,16 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
   const videoDir = mkdtempSync(join(tmpdir(), "copy-video-"));
 
   try {
-    /* 1. Desktop pass with a video: scroll down slowly, one screenshot per screen. */
+    /* 1. Desktop pass with a video: scroll down slowly, one screenshot per screen (skipped in lite mode). */
+    let res: Awaited<ReturnType<typeof open>> = null;
+    if (!o.lite) {
     log("desktop video + screens");
     const vctx = await browser.newContext({ ...opts, viewport: { width: 1440, height: 900 }, recordVideo: { dir: videoDir, size: { width: 1440, height: 900 } } });
     ctxs.push(vctx);
     store.watch(vctx);
     vctx.on("page", (p) => p.on("popup", (x) => x.close().catch(() => {})));
     const vp = await vctx.newPage();
-    const res = await open(vp, url);
+    res = await open(vp, url);
     if (!res) throw new Error("the site did not answer");
     if (res.status() >= 400) throw new Error(`the site answered ${res.status()}`);
     await scrollThrough(vp, {
@@ -486,6 +494,7 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
         // no video
       }
     }
+    }
 
     /* 2. Desktop pass for the copy: first screen, full page, canvases, design, text, then the linked pages. */
     log("desktop capture");
@@ -494,8 +503,19 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
     store.watch(ctx);
     ctx.on("page", (p) => p.on("popup", (x) => x.close().catch(() => {})));
     const page = await ctx.newPage();
-    await open(page, url);
-    await scrollThrough(page, { slow: false });
+    const res2 = await open(page, url);
+    res ??= res2;
+    if (!res) throw new Error("the site did not answer");
+    if (res.status() >= 400) throw new Error(`the site answered ${res.status()}`);
+    if (o.lite) {
+      log("desktop screens");
+      await scrollThrough(page, {
+        slow: true,
+        each: async (i) => out.set(`screens/desktop-${String(i + 1).padStart(2, "0")}.jpg`, await jpg(await page.screenshot({ type: "png" }), 78)),
+      });
+    } else {
+      await scrollThrough(page, { slow: false });
+    }
     const finalUrl = page.url();
     out.set("screens/desktop-first-screen.png", await page.screenshot({ type: "png" }));
     const full = await fullShot(page);
@@ -504,7 +524,7 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
     const look = await page.evaluate(design);
     const text = await page.evaluate(outline);
     out.set("text.md", `# ${info.title}\n\n${text}\n`);
-    const linked = await page.evaluate(routes, MAX_PAGES);
+    const linked = o.original ? [] : await page.evaluate(routes, o.lite ? 3 : MAX_PAGES);
     const pages: Record<string, string> = { [pageKey(new URL(finalUrl))]: "index.html", [pageKey(start)]: "index.html" };
     for (const l of linked) pages[pageKey(new URL(l))] = `${slugOf(new URL(l))}.html`;
     const mainCanvas = await canvasShots(page, "", out);
@@ -546,7 +566,7 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
       let i = 0;
       await scrollThrough(mp, {
         slow: false,
-        each: async () => { if (i < 12) out.set(`screens/mobile-${String(++i).padStart(2, "0")}.jpg`, await jpg(await mp.screenshot({ type: "png" }))); },
+        each: async () => { if (i < (o.lite ? 4 : 12)) out.set(`screens/mobile-${String(++i).padStart(2, "0")}.jpg`, await jpg(await mp.screenshot({ type: "png" }))); },
       });
       out.set("screens/mobile-first-screen.png", await mp.screenshot({ type: "png" }));
       const mf = await fullShot(mp);
@@ -570,11 +590,11 @@ export async function capture(browser: Browser, url: string, brief: Brief = {}, 
     out.set("design.json", JSON.stringify(designOut, null, 2));
     out.set("network.json", JSON.stringify({ websockets: store.sockets, requests: store.log }, null, 2));
     out.set("page.json", JSON.stringify({ url, finalUrl, status: res.status(), captured: new Date().toISOString(), info, pages: extra }, null, 2));
-    if (brief.image) out.set(`your-image${(brief.image.name.match(/\.[a-z0-9]{2,5}$/i)?.[0] ?? ".png").toLowerCase()}`, brief.image.data);
-    out.set("brief.json", JSON.stringify({ name: brief.name ?? null, ticker: brief.ticker ?? null, colors: brief.colors ?? null, notes: brief.notes ?? null, image: brief.image?.name ?? null }, null, 2));
+    if (brief.image) out.set(imageName(brief)!, brief.image.data);
+    out.set("brief.json", briefJson(brief));
     out.set("serve.mjs", SERVE);
     out.set("Preview.bat", "@echo off\r\ncd /d \"%~dp0\"\r\nstart \"\" http://localhost:4321/snapshot/index.html\r\nnode serve.mjs\r\n");
-    out.set("START HERE.md", readme({ url, finalUrl, info, look: designOut, store, brief, extra, out }));
+    out.set("START HERE.md", readme({ url: o.original ?? url, finalUrl, info, look: designOut, store, brief, extra, out, source: o.source }));
 
     let bytes = 0;
     for (const v of out.values()) bytes += typeof v === "string" ? Buffer.byteLength(v) : v.length;
@@ -625,7 +645,23 @@ function varsFrom(store: Store) {
   return vars;
 }
 
-function readme(x: { url: string; finalUrl: string; info: SiteInfo; look: ReturnType<typeof design> & { cssVariables: Record<string, string> }; store: Store; brief: Brief; extra: { url: string; file: string; title: string; ok: boolean }[]; out: Map<string, Buffer | string> }) {
+/** The brief section of START HERE.md (also rewritten into archived packs, see rebrief). */
+function briefLines(brief: Brief) {
+  const val = (v: string | null | undefined, empty: string) => (v && v.trim() ? v.trim() : `_${empty}_`);
+  return [
+    "## The brief",
+    `- **New name:** ${val(brief.name, "not set, pick one")}`,
+    `- **Ticker:** ${val(brief.ticker ? `$${brief.ticker}` : null, "not set")}`,
+    `- **Colours:** ${val(brief.colors, "not set, propose a new palette")}`,
+    `- **Image:** ${imageName(brief) ?? "_none, make new images_"}`,
+    `- **Notes:** ${val(brief.notes, "none")}`,
+    "",
+  ];
+}
+const imageName = (brief: Brief) => (brief.image ? `your-image${(brief.image.name.match(/\.[a-z0-9]{2,5}$/i)?.[0] ?? ".png").toLowerCase()}` : null);
+const briefJson = (brief: Brief) => JSON.stringify({ name: brief.name ?? null, ticker: brief.ticker ?? null, colors: brief.colors ?? null, notes: brief.notes ?? null, image: brief.image?.name ?? null }, null, 2);
+
+function readme(x: { url: string; finalUrl: string; info: SiteInfo; look: ReturnType<typeof design> & { cssVariables: Record<string, string> }; store: Store; brief: Brief; extra: { url: string; file: string; title: string; ok: boolean }[]; out: Map<string, Buffer | string>; source?: string }) {
   const { info, look, store, brief } = x;
   const site = new URL(x.finalUrl).host;
   const hosts = new Map<string, { n: number; api: Set<string> }>();
@@ -640,20 +676,14 @@ function readme(x: { url: string; finalUrl: string; info: SiteInfo; look: Return
   }
   const anim = Object.entries(look.animation).filter(([k, v]) => v && k !== "cssAnimations" && k !== "threeVersion").map(([k]) => k);
   const screens = [...x.out.keys()].filter((k) => k.startsWith("screens/")).length;
-  const val = (v: string | null | undefined, empty: string) => (v && v.trim() ? v.trim() : `_${empty}_`);
   const L = [
     `# Copy tek: ${site}`,
     "",
-    `Captured ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC from ${x.url}${x.finalUrl !== x.url ? ` (ended up at ${x.finalUrl})` : ""} by Meta Radar.`,
+    `Captured ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC from ${x.url}${x.finalUrl !== x.url && !x.source ? ` (ended up at ${x.finalUrl})` : ""} by Meta Radar.`,
+    ...(x.source ? [`**${x.source}**`, ""] : []),
     "Give this whole zip to Claude to rebuild it as a new site.",
     "",
-    "## The brief",
-    `- **New name:** ${val(brief.name, "not set, pick one")}`,
-    `- **Ticker:** ${val(brief.ticker ? `$${brief.ticker}` : null, "not set")}`,
-    `- **Colours:** ${val(brief.colors, "not set, propose a new palette")}`,
-    `- **Image:** ${brief.image ? [...x.out.keys()].find((k) => k.startsWith("your-image")) : "_none, make new images_"}`,
-    `- **Notes:** ${val(brief.notes, "none")}`,
-    "",
+    ...briefLines(brief),
     "## The original",
     `- **Title:** ${info.title || "–"}`,
     `- **Description:** ${info.description || "–"}`,
@@ -677,7 +707,7 @@ function readme(x: { url: string; finalUrl: string; info: SiteInfo; look: Return
     "",
     "## In this pack",
     `- **screens/**: ${screens} screenshots: every screen while scrolling (desktop and mobile), first screens in full quality, full-page shots, linked pages.`,
-    "- **video/scroll-desktop.webm**: a slow scroll through the page, to see the animations.",
+    ...(x.out.has("video/scroll-desktop.webm") ? ["- **video/scroll-desktop.webm**: a slow scroll through the page, to see the animations."] : []),
     "- **snapshot/index.html**: frozen offline copy (scripts removed, files point at files/). Double-click **Preview.bat** to view it with fonts (needs Node), or open the HTML directly.",
     `- **files/**: all ${store.files.size} files the site loaded, unmodified (HTML, JS, CSS, images, fonts, video, ${Math.round(store.total / 1048576)} MB).`,
     "- **text.md**: every visible text in reading order. **design.json**: colours, fonts, type scale, CSS variables, animation libraries.",
@@ -713,4 +743,76 @@ export function zipPack(p: Pack) {
     z[`${p.root}/${path}`] = [data, { level: STORED.test(path) ? 0 : 6 }];
   }
   return Buffer.from(zipSync(z));
+}
+
+/* ----------------------------------------------------------------------------------------------------------------
+ * Sites that are already down: Radar's own archive first, then the Wayback Machine
+ * -------------------------------------------------------------------------------------------------------------- */
+
+/** An archived pack with a new brief: brief.json, the image and the brief section of START HERE.md are replaced. */
+export function rebrief(zip: Buffer, brief: Brief, note: string) {
+  const files = unzipSync(new Uint8Array(zip));
+  const names = Object.keys(files).filter((k) => !k.endsWith("/"));
+  const root = names[0].split("/")[0];
+  const map = new Map<string, Buffer | string>();
+  for (const k of names) map.set(k.slice(root.length + 1), Buffer.from(files[k]));
+  for (const k of [...map.keys()]) if (k.startsWith("your-image.")) map.delete(k);
+  if (brief.image) map.set(imageName(brief)!, brief.image.data);
+  map.set("brief.json", briefJson(brief));
+  let md = map.get("START HERE.md")?.toString() ?? "";
+  const a = md.indexOf("## The brief");
+  const b = md.indexOf("## The original");
+  if (a >= 0 && b > a) md = md.slice(0, a) + briefLines(brief).join("\n") + "\n" + md.slice(b);
+  md = md.replace("Give this whole zip", `**${note}**\n\nGive this whole zip`);
+  map.set("START HERE.md", md);
+  return { zip: zipPack({ root, files: map, title: "", finalUrl: "", bytes: 0 }), root };
+}
+
+/** The newest Wayback Machine copy of a URL, as a capture address without the Wayback toolbar. */
+export async function waybackUrl(url: string) {
+  const j = (await fetch(`https://archive.org/wayback/available?url=${encodeURIComponent(url)}`, { signal: AbortSignal.timeout(20_000) })
+    .then((r) => r.json())
+    .catch(() => null)) as { archived_snapshots?: { closest?: { available?: boolean; status?: string; url?: string; timestamp?: string } } } | null;
+  const c = j?.archived_snapshots?.closest;
+  if (!c?.available || !c.url || !c.timestamp || !/^2/.test(c.status ?? "")) return null;
+  const at = c.url.replace(/^http:/, "https:").replace(`/web/${c.timestamp}/`, `/web/${c.timestamp}if_/`);
+  const t = c.timestamp;
+  return { url: at, when: `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)} ${t.slice(8, 10)}:${t.slice(10, 12)} UTC` };
+}
+
+/** Asks the Wayback Machine to save a page (free, permanent). Best effort: errors and rate limits are ignored. */
+export async function waybackSave(url: string) {
+  const r = await fetch(`https://web.archive.org/save/${url}`, { signal: AbortSignal.timeout(90_000), redirect: "manual" }).catch(() => null);
+  return r?.status ?? 0;
+}
+
+/**
+ * Copy tek with fallbacks: the live site; if it's down, Radar's own archived pack (`archive`); then the newest
+ * Wayback Machine copy. `note` says where the copy came from when it isn't the live site.
+ */
+export async function captureAny(
+  browser: Browser, url: string, brief: Brief, log: (s: string) => void,
+  x: { lite?: boolean; archive?: () => Promise<{ zip: Buffer; when: string } | null> } = {},
+) {
+  try {
+    const p = await capture(browser, url, brief, log, { lite: x.lite });
+    return { zip: zipPack(p), root: p.root, title: p.title as string | null, note: null as string | null };
+  } catch (e) {
+    if (x.lite) throw e;
+    const why = (e as Error).message.split("\n")[0].replace(/^page\.goto: /, "").slice(0, 120);
+    log(`live site failed (${why}), trying the archives`);
+    const own = await x.archive?.().catch(() => null);
+    if (own) {
+      const note = `The site was down (${why}), so this is Radar's own copy saved ${own.when}.`;
+      const r = rebrief(own.zip, brief, note);
+      return { zip: r.zip, root: r.root, title: null, note };
+    }
+    const wb = await waybackUrl(url);
+    if (wb) {
+      const note = `The site was down (${why}), so this was captured from the Wayback Machine copy of ${wb.when}.`;
+      const p = await capture(browser, wb.url, brief, log, { original: url, source: note });
+      return { zip: zipPack(p), root: p.root, title: p.title, note };
+    }
+    throw new Error(`${why}; no archived copy of it exists`);
+  }
 }

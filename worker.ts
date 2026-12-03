@@ -7,7 +7,7 @@
 import { uploadFiles } from "@huggingface/hub";
 import { chromium } from "playwright";
 import { scanPage } from "./core.ts";
-import { capture, zipPack } from "./copy.ts";
+import { captureAny, waybackSave } from "./copy.ts";
 
 const RADAR = (process.env.RADAR_URL ?? "").replace(/\/$/, "");
 const TOKEN = process.env.WORKER_TOKEN ?? "";
@@ -68,6 +68,7 @@ async function scanAll(queue: { mint: string; url: string }[]) {
           error: null, color: s.color, theme: s.theme,
         });
         ok++;
+        if (toSave.length < 300) toSave.push(s.finalUrl || url);
       } catch (e) {
         results.push({ mint, url, checked_at: now, error: String((e as Error).message ?? e).slice(0, 300) });
         failed++;
@@ -80,53 +81,85 @@ async function scanAll(queue: { mint: string; url: string }[]) {
 }
 
 /**
- * Copy tek: whole-site captures asked for in the dashboard. The zip goes to the dataset (copies/), then Radar is told
- * where it is. Checked before every round of site scans, so a request starts within half a minute.
+ * Copy tek: whole-site captures asked for in the dashboard, plus the automatic archive of tech sites (a lighter copy
+ * of each, taken when there's nothing else to do). The zip goes to the dataset (copies/), then Radar is told where it
+ * is. A request on a site that is down falls back to Radar's saved copy of it, then to the Wayback Machine.
  */
-type CopyJob = { id: number; url: string; name: string | null; ticker: string | null; colors: string | null; notes: string | null; image: string | null; image_name: string | null };
-const COPY_MS = 8 * 60_000;
-async function copies() {
-  for (let n = 0; n < 5; n++) {
-    let job: CopyJob | null = null;
-    try {
-      job = (await api("/api/worker/copies")) as CopyJob | null;
-    } catch (e) {
-      console.log(`copies: ${(e as Error).message}`);
-    }
-    if (!job) return;
-    const t = Date.now();
-    console.log(`copy #${job.id}: ${job.url}`);
-    let report: Record<string, unknown>;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const pack = await Promise.race([
-        capture(browser, job.url, {
-          name: job.name, ticker: job.ticker, colors: job.colors, notes: job.notes,
-          image: job.image ? { name: job.image_name ?? "image.png", data: Buffer.from(job.image, "base64") } : null,
-        }, (s) => console.log(`  ${s}`)),
-        new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error("the capture took too long")), COPY_MS); }),
-      ]);
-      clearTimeout(timer);
-      const zip = zipPack(pack);
-      const file = `${job.id}-${pack.root}.zip`;
-      // Same queue as the screenshot uploads: two commits at once would conflict.
-      const up = chain.then(() => uploadFiles({ repo: { type: "dataset", name: HF_REPO }, accessToken: HF_TOKEN, files: [{ path: `copies/${file}`, content: new Blob([new Uint8Array(zip)]) }], commitTitle: `copy: ${file}` }));
-      chain = up.then(() => {}, () => {});
-      await up;
-      report = { id: job.id, ok: true, file, bytes: zip.length, title: pack.title };
-      console.log(`copy #${job.id}: ${file}, ${(zip.length / 1048576).toFixed(1)} MB in ${Math.round((Date.now() - t) / 1000)}s`);
-    } catch (e) {
-      report = { id: job.id, ok: false, error: String((e as Error).message ?? e).split(String.fromCharCode(10))[0].slice(0, 300) };
-      console.log(`copy #${job.id} failed: ${report.error}`);
-    } finally {
-      clearTimeout(timer);
-    }
-    await api("/api/worker/copies", { method: "POST", body: JSON.stringify(report) }).catch((e) => console.log(`copies report: ${(e as Error).message}`));
-  }
+type CopyJob = {
+  id: number; url: string; name: string | null; ticker: string | null; colors: string | null; notes: string | null;
+  image: string | null; image_name: string | null; auto: number; archive: { file: string; at: number } | null;
+};
+const COPY_MS = 10 * 60_000;
+
+/** A saved pack from the dataset. */
+async function savedPack(a: { file: string; at: number }) {
+  const r = await fetch(`https://huggingface.co/datasets/${HF_REPO}/resolve/main/copies/${a.file}`, { headers: { authorization: `Bearer ${HF_TOKEN}` }, signal: AbortSignal.timeout(120_000) });
+  if (!r.ok) return null;
+  return { zip: Buffer.from(await r.arrayBuffer()), when: `${new Date(a.at).toISOString().slice(0, 16).replace("T", " ")} UTC` };
 }
 
+/** Runs one job from the queue; false when there was none. auto: also take the archive. */
+async function copyOne(auto: boolean) {
+  let job: CopyJob | null = null;
+  try {
+    job = (await api(`/api/worker/copies?auto=${auto ? 1 : 0}`)) as CopyJob | null;
+  } catch (e) {
+    console.log(`copies: ${(e as Error).message}`);
+  }
+  if (!job) return false;
+  const t = Date.now();
+  const kind = job.auto ? "archive" : "copy";
+  console.log(`${kind} #${job.id}: ${job.url}`);
+  let report: Record<string, unknown>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const brief = {
+      name: job.name, ticker: job.ticker, colors: job.colors, notes: job.notes,
+      image: job.image ? { name: job.image_name ?? "image.png", data: Buffer.from(job.image, "base64") } : null,
+    };
+    const saved = job.archive;
+    const got = await Promise.race([
+      captureAny(browser, job.url, brief, (s) => console.log(`  ${s}`), { lite: !!job.auto, archive: saved ? () => savedPack(saved) : undefined }),
+      new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error("the capture took too long")), COPY_MS); }),
+    ]);
+    clearTimeout(timer);
+    const file = `${job.id}-${got.root}.zip`;
+    // Same queue as the screenshot uploads: two commits at once would conflict.
+    const up = chain.then(() => uploadFiles({ repo: { type: "dataset", name: HF_REPO }, accessToken: HF_TOKEN, files: [{ path: `copies/${file}`, content: new Blob([new Uint8Array(got.zip)]) }], commitTitle: `${kind}: ${file}` }));
+    chain = up.then(() => {}, () => {});
+    await up;
+    report = { id: job.id, ok: true, file, bytes: got.zip.length, title: got.title, note: got.note };
+    console.log(`${kind} #${job.id}: ${file}, ${(got.zip.length / 1048576).toFixed(1)} MB in ${Math.round((Date.now() - t) / 1000)}s${got.note ? ` (${got.note})` : ""}`);
+  } catch (e) {
+    report = { id: job.id, ok: false, error: String((e as Error).message ?? e).split(String.fromCharCode(10))[0].slice(0, 300) };
+    console.log(`${kind} #${job.id} failed: ${report.error}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  await api("/api/worker/copies", { method: "POST", body: JSON.stringify(report) }).catch((e) => console.log(`copies report: ${(e as Error).message}`));
+  return true;
+}
+
+/**
+ * Every scanned site is also sent to the Wayback Machine (free, permanent), one every 10 s in the background, so
+ * even sites outside the tech archive can be copied after they're taken down.
+ */
+const toSave: string[] = [];
+let saved = 0;
+let saving = false;
+const saver = setInterval(async () => {
+  if (saving || !toSave.length) return;
+  saving = true;
+  try {
+    if ((await waybackSave(toSave.shift()!)) > 0) saved++;
+  } finally {
+    saving = false;
+  }
+}, 10_000);
+
 while (Date.now() - started < BUDGET) {
-  await copies();
+  // Requests from the dashboard first (a few in a row at most, so site scans keep going).
+  for (let n = 0; n < 3 && (await copyOne(false)); n++);
   let queue: { mint: string; url: string }[] = [];
   try {
     queue = (await api(`/api/worker/sites?limit=${MAX}`)) as { mint: string; url: string }[];
@@ -136,9 +169,11 @@ while (Date.now() - started < BUDGET) {
   if (queue.length) {
     console.log(`${new Date().toISOString().slice(11, 19)} ${queue.length} sites queued`);
     await scanAll(queue);
-  } else {
+  } else if (!(await copyOne(true))) {
+    // Nothing to scan and nothing to archive.
     await new Promise((r) => setTimeout(r, 20_000));
   }
 }
+clearInterval(saver);
 await browser.close();
-console.log(`done: ${ok} scanned, ${failed} failed in ${Math.round((Date.now() - started) / 60_000)} min`);
+console.log(`done: ${ok} scanned, ${failed} failed, ${saved} sent to the Wayback Machine in ${Math.round((Date.now() - started) / 60_000)} min`);
