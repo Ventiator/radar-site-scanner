@@ -59,12 +59,14 @@ async function scanAll(queue: { mint: string; url: string }[]) {
       const now = Date.now();
       try {
         const s = await scanPage(browser, url, { light: true });
-        files.push({ path: `shots/${mint}-d.webp`, content: new Blob([new Uint8Array(s.desktop)]) });
-        if (s.mobile) files.push({ path: `shots/${mint}-m.webp`, content: new Blob([new Uint8Array(s.mobile)]) });
+        // One folder per day: a Hugging Face folder holds at most 10,000 files, and the flat shots/ hit that on 2026-12-06.
+        const dir = `shots/${new Date(now).toISOString().slice(0, 10)}`;
+        files.push({ path: `${dir}/${mint}-d.webp`, content: new Blob([new Uint8Array(s.desktop)]) });
+        if (s.mobile) files.push({ path: `${dir}/${mint}-m.webp`, content: new Blob([new Uint8Array(s.mobile)]) });
         results.push({
           mint, url, checked_at: now, status: s.status, final_url: s.finalUrl, title: s.info.title, description: s.info.description,
           headings: JSON.stringify(s.info.headings), text: s.info.text, links: JSON.stringify(s.info.links), stack: JSON.stringify(s.info.stack),
-          signals: JSON.stringify(s.info.signals), shot_desktop: `media/shots/${mint}-d.webp`, shot_mobile: s.mobile ? `media/shots/${mint}-m.webp` : null,
+          signals: JSON.stringify(s.info.signals), shot_desktop: `media/${dir}/${mint}-d.webp`, shot_mobile: s.mobile ? `media/${dir}/${mint}-m.webp` : null,
           error: null, color: s.color, theme: s.theme,
         });
         ok++;
