@@ -57,6 +57,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # Radar alarm: GitHub emails the repo owner when a run fails. Once an hour (first quarter), fail the run if Radar's
+      # launch feed is silent or its disk is nearly full, so an outage can't go unnoticed for a day again.
+      - name: Radar health
+        if: always()
+        run: |
+          code=$(curl -s -m 30 -o health.json -w "%{http_code}" "$RADAR_URL/api/health" || echo 000)
+          cat health.json 2>/dev/null; echo
+          if [ "$code" != "200" ] && [ $((10#$(date -u +%M))) -lt 15 ]; then
+            echo "::error::META RADAR is unhealthy (HTTP $code). Check https://railway.com and the dashboard."
+            exit 1
+          fi
+        env:
+          RADAR_URL: ${{ secrets.RADAR_URL }}
+
       # GitHub pauses scheduled workflows after 60 days without a commit: touch a file once a month.
       - name: Keep the schedule alive
         run: |
